@@ -86,6 +86,16 @@ body {
 }
 .sidebar-header select:focus { border-color: var(--color-accent); }
 
+.thinking-toggle-row {
+  display: flex; align-items: center; gap: 8px; margin-top: 10px;
+  font-size: 13px; color: var(--color-text-secondary);
+  cursor: pointer; user-select: none;
+}
+.thinking-toggle-row input[type="checkbox"] {
+  width: 16px; height: 16px; accent-color: var(--color-accent); cursor: pointer;
+}
+.thinking-toggle-row input[type="checkbox"]:disabled { opacity: 0.5; cursor: not-allowed; }
+
 .btn-new-chat {
   width: 100%; margin-top: 10px; padding: 10px; border-radius: var(--radius-sm);
   border: 1px dashed var(--color-border); background: transparent;
@@ -237,14 +247,6 @@ body {
 .thinking-block.streaming .thinking-status::after {
   content: "▍"; animation: blink 0.8s infinite;
 }
-.thinking-block.thinking-runaway summary {
-  color: var(--color-danger);
-}
-.thinking-block.thinking-runaway {
-  border-color: var(--color-danger);
-  background: rgba(239,68,68,0.05);
-}
-
 /* Streaming cursor */
 .streaming-cursor::after { content: "▍"; animation: blink 0.8s infinite; }
 @keyframes blink { 50% { opacity: 0; } }
@@ -395,7 +397,12 @@ body {
     <select id="modelSelect">
       <option value="qwen4b">Qwen3.5-4B (OptiQ-4bit)</option>
       <option value="qwen9b">Qwen3.5-9B (MLX-4bit)</option>
+      <option value="qwenNovel">Qwen3.5-4B-Novel (微调·小说)</option>
     </select>
+    <label class="thinking-toggle-row" id="thinkingToggleRow" title="关闭思考模式可避免模型长时间推理无输出">
+      <input type="checkbox" id="thinkingToggle" />
+      <span>思考模式 (Thinking)</span>
+    </label>
     <button class="btn-new-chat" id="btnNewChat">＋ 新建对话</button>
   </div>
   <div class="sidebar-search">
@@ -444,6 +451,7 @@ const MODELS = {
     apiBase: "http://localhost:8080/v1",
     modelPath: "mlx-community/Qwen3.5-4B-OptiQ-4bit",
     supportsVision: false,
+    enableThinking: false,   // 关闭思考模式，避免 <think> 过长阻塞输出
   },
   qwen9b: {
     name: "Qwen3.5-9B (MLX-4bit)",
@@ -451,6 +459,16 @@ const MODELS = {
     apiBase: "http://localhost:8081/v1",
     modelPath: "mlx-community/Qwen3.5-9B-MLX-4bit",
     supportsVision: false,
+    enableThinking: false,
+  },
+  qwenNovel: {
+    name: "Qwen3.5-4B-Novel (微调·小说创作)",
+    shortName: "Qwen3.5-4B-Novel",
+    apiBase: "http://localhost:8082/v1",
+    modelPath: "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+    adapterPath: "../fine-tune/qwen-novel-lora-mlx",
+    supportsVision: false,
+    enableThinking: false,
   },
 };
 
@@ -470,11 +488,14 @@ const $btnStop = document.getElementById("btnStop");
 const $btnAttach = document.getElementById("btnAttach");
 const $fileInput = document.getElementById("fileInput");
 const $filePreviewArea = document.getElementById("filePreviewArea");
+const $thinkingToggle = document.getElementById("thinkingToggle");
+const $thinkingToggleRow = document.getElementById("thinkingToggleRow");
 
 // ==================== STATE ====================
 let conversations = [];
 let activeId = null;
 let selectedModelId = "qwen4b";
+let thinkingEnabled = false;   // Global override; per-model default used when unchanged
 let isStreaming = false;
 let abortController = null;
 let searchQuery = "";
@@ -500,6 +521,7 @@ function saveState() {
     localStorage.setItem("qwen-chat-conversations", JSON.stringify(conversations));
     localStorage.setItem("qwen-chat-active-id", activeId || "");
     localStorage.setItem("qwen-chat-selected-model", selectedModelId);
+    localStorage.setItem("qwen-chat-thinking-enabled", thinkingEnabled ? "1" : "0");
   } catch (e) {
     if (e.name === "QuotaExceededError") {
       showToast("存储空间不足，请删除部分旧会话", "error");
@@ -513,6 +535,7 @@ function loadState() {
     conversations = raw ? JSON.parse(raw) : [];
     activeId = localStorage.getItem("qwen-chat-active-id") || null;
     selectedModelId = localStorage.getItem("qwen-chat-selected-model") || "qwen4b";
+    thinkingEnabled = localStorage.getItem("qwen-chat-thinking-enabled") === "1";
   } catch (e) {
     conversations = [];
     activeId = null;
@@ -764,11 +787,13 @@ async function streamChat(modelId, messages, onReasoning, onChunk, onDone, onErr
     model: model.modelPath,
     messages: messages.map(m => ({ role: m.role, content: buildAPIContent(m, model) })),
     stream: true,
+    chat_template_kwargs: { enable_thinking: thinkingEnabled },
     max_tokens: 4096,
     temperature: 0.6,
     top_p: 0.9,
+    top_k: 30,
+    presence_penalty: 1.5,
     repetition_penalty: 1.05,
-    frequency_penalty: 0.1,
   };
 
   try {
@@ -928,7 +953,7 @@ async function sendMessage() {
   // Add user message with attachments
   addMessage("user", content, attachments);
   renderAll();
-  scrollToBottom();
+  scrollToBottom(true);
 
   // Prepare assistant placeholder
   const conv = getActiveConv();
@@ -954,25 +979,64 @@ async function sendMessage() {
     (reasoning) => {
       assistantMsg.thinking += reasoning;
 
-      // Detect thinking loop: last 3 non-empty lines repeat the same long pattern
-      const lines = assistantMsg.thinking.split("\n").filter(l => l.trim());
-      const loopDetected = lines.length >= 3
-        && lines[lines.length - 1] === lines[lines.length - 2]
-        && lines[lines.length - 2] === lines[lines.length - 3]
-        && lines[lines.length - 1].length > 15;
-
-      // Auto-stop if thinking is excessively long with no content
-      const thinkingRunaway = !assistantMsg.content
-        && assistantMsg.thinking.length > 2500;
-
-      if (loopDetected || thinkingRunaway) {
-        const reason = loopDetected ? "检测到思考循环，已自动停止" : "思考过长无输出，已自动停止";
-        if (!assistantMsg.content) {
-          assistantMsg.content = `⚠️ ${reason}`;
-        }
-        assistantMsg.thinking += `\n\n[${reason}]`;
+      // ── 思考过长 / 死循环检测 ──
+      // 策略 1: 思考超过阈值且无任何正文输出 → 强制终止
+      const MAX_THINKING_CHARS = 3000;
+      if (!assistantMsg.content && assistantMsg.thinking.length > MAX_THINKING_CHARS) {
+        assistantMsg.content = "⚠️ 思考超过 " + MAX_THINKING_CHARS + " 字符仍未输出，已自动停止（可能陷入循环）";
+        assistantMsg.thinking += "\n\n[思考超长，已自动停止]";
         abortController.abort();
         return;
+      }
+
+      // 策略 2: 5 行连续完全相同 → 死循环
+      const lines = assistantMsg.thinking.split("\n").filter(l => l.trim());
+      const last5 = lines.slice(-5);
+      if (last5.length === 5
+        && last5.every(l => l === last5[0])
+        && last5[0].length > 10) {
+        if (!assistantMsg.content) {
+          assistantMsg.content = "⚠️ 检测到思考循环（重复同一行），已自动停止";
+        }
+        assistantMsg.thinking += "\n\n[检测到思考循环，已自动停止]";
+        abortController.abort();
+        return;
+      }
+
+      // 策略 3: 短周期循环 (2-3 行交替重复 ≥ 3 轮)
+      function detectShortCycle(ls, period) {
+        if (ls.length < period * 3) return false;
+        const lastCycle = ls.slice(-period);
+        const prevCycle = ls.slice(-period * 2, -period);
+        const prevPrevCycle = ls.slice(-period * 3, -period * 2);
+        return (
+          lastCycle.join("|") === prevCycle.join("|") &&
+          prevCycle.join("|") === prevPrevCycle.join("|") &&
+          lastCycle.some(l => l.length > 8)
+        );
+      }
+      if ((detectShortCycle(lines, 2) || detectShortCycle(lines, 3)) && lines.length >= 9) {
+        if (!assistantMsg.content) {
+          assistantMsg.content = "⚠️ 检测到思考循环（交替重复），已自动停止";
+        }
+        assistantMsg.thinking += "\n\n[检测到交替循环，已自动停止]";
+        abortController.abort();
+        return;
+      }
+
+      // 策略 4: 尾部连续重复字符/短片段（如 "......" 或重复短语）
+      const tail = assistantMsg.thinking.slice(-120);
+      if (tail.length >= 80) {
+        const uniqueChars = new Set(tail).size;
+        if (uniqueChars <= 5) {
+          // 几乎只有不超过 5 种字符在重复
+          if (!assistantMsg.content) {
+            assistantMsg.content = "⚠️ 检测到思考退化（重复片段），已自动停止";
+          }
+          assistantMsg.thinking += "\n\n[检测到字符级重复，已自动停止]";
+          abortController.abort();
+          return;
+        }
       }
 
       updateAssistantBubble(assistantMsg.id, assistantMsg.thinking, assistantMsg.content, true);
@@ -1111,27 +1175,33 @@ function updateAssistantBubble(msgId, thinking, rawContent, streaming) {
     bubble.classList.remove("streaming-cursor");
     attachCopyButtons();
   }
+  // innerHTML replacement resets scroll position of the .thinking-content div.
+  // Force it to the bottom so the latest reasoning tokens are visible.
+  const thinkingDiv = bubble.querySelector(".thinking-content");
+  if (thinkingDiv) {
+    thinkingDiv.scrollTop = thinkingDiv.scrollHeight;
+  }
 }
 
 function buildAssistantHTML(thinking, content, streaming) {
   let html = "";
-  // Thinking section
   if (thinking) {
     const streamingClass = streaming && !content ? " streaming" : "";
-    const thinkingLong = !content && thinking.length > 1000;
-    const thinkingRunaway = !content && thinking.length > 2000;
+    const thinkingDeep = !content && thinking.length > 1000;
+    const thinkingVeryDeep = !content && thinking.length > 2000;
+    const thinkingDanger = !content && thinking.length > 2800;
     let statusText = streaming ? "思考中..." : "共 " + thinking.length + " 字符";
-    if (thinkingRunaway) statusText = "⚠️ 思考过长，可能陷入循环...";
-    else if (thinkingLong) statusText = "思考中...（较长）";
+    if (thinkingDanger) statusText = "⚠️ 思考过长，接近自动停止阈值...";
+    else if (thinkingVeryDeep) statusText = "深度思考中...（接近上限，若长时间无输出建议关闭思考模式）";
+    else if (thinkingDeep) statusText = "思考中...（较长，可关闭思考模式加速）";
 
-    html += `<details class="thinking-block${streamingClass}${thinkingRunaway ? " thinking-runaway" : ""}" ${streaming ? "open" : ""}>
+    html += `<details class="thinking-block${streamingClass}" ${streaming ? "open" : ""}>
       <summary>思考过程 <span class="thinking-status">${statusText}</span></summary>
       <div class="thinking-content">${escapeHtml(thinking)}</div>
     </details>`;
   } else if (streaming && !content) {
     html += `<div class="thinking-block streaming"><summary>思考过程 <span class="thinking-status">等待响应...</span></summary></div>`;
   }
-  // Content section
   if (content) {
     html += streaming ? escapeHtml(content) : renderMarkdown(content);
   }
@@ -1231,11 +1301,25 @@ window.copyCode = function(btn) {
   });
 };
 
-function scrollToBottom() {
+function scrollToBottom(force) {
   requestAnimationFrame(() => {
-    $messageArea.scrollTop = $messageArea.scrollHeight;
+    if (force || !userScrolledUp) {
+      $messageArea.scrollTop = $messageArea.scrollHeight;
+      if (force) userScrolledUp = false;
+    }
   });
 }
+
+// Track whether the user has intentionally scrolled up away from the bottom.
+// We use a scroll listener rather than checking scrollTop on each call,
+// because innerHTML changes (during streaming updates) can reset scrollTop
+// to 0, which would incorrectly look like the user scrolled up.
+let userScrolledUp = false;
+$messageArea.addEventListener("scroll", () => {
+  const threshold = 80;
+  const distFromBottom = $messageArea.scrollHeight - $messageArea.scrollTop - $messageArea.clientHeight;
+  userScrolledUp = distFromBottom > threshold;
+});
 
 // ==================== EVENT HANDLERS ====================
 $btnSend.addEventListener("click", sendMessage);
@@ -1320,12 +1404,21 @@ $msgInput.addEventListener("keydown", (e) => {
 $modelSelect.addEventListener("change", () => {
   selectedModelId = $modelSelect.value;
   $modelBadge.textContent = MODELS[selectedModelId].shortName;
+  // Sync thinking toggle to the new model's default
+  const model = MODELS[selectedModelId];
+  thinkingEnabled = model.enableThinking === true;
+  $thinkingToggle.checked = thinkingEnabled;
+  saveState();
   // Update current conversation's model
   const conv = getActiveConv();
   if (conv) {
     conv.modelId = selectedModelId;
-    saveState();
   }
+});
+
+$thinkingToggle.addEventListener("change", () => {
+  thinkingEnabled = $thinkingToggle.checked;
+  saveState();
 });
 
 $searchInput.addEventListener("input", () => {
@@ -1351,6 +1444,7 @@ function init() {
   loadState();
   $modelSelect.value = selectedModelId;
   $modelBadge.textContent = MODELS[selectedModelId].shortName;
+  $thinkingToggle.checked = thinkingEnabled;
 
   // Validate activeId still exists
   if (activeId && !conversations.find(c => c.id === activeId)) {
